@@ -66,6 +66,25 @@ const deepseekCapabilities = "You run on the DeepSeek API (OpenAI-compatible). K
 	"External MCP servers you are configured to bridge (declared in ~/.pilot/mcp.json) speak MCP JSON-RPC (POST /: initialize, then keep the Mcp-Session-Id response header, then tools/call, with an Authorization: Bearer token), NOT REST — do not guess REST paths; GET /health is the one unauthenticated read. Their tools appear prefixed with the server's name. " +
 	"You are SELF-MODIFIABLE: you ARE the Go program 'pilot', whose source lives at $PILOT_DIR — main.go is the host loop, lineedit.go the line editor. You can read_file and write_file your own source and then tell the user to run /redeploy (rebuild + re-exec in place, session preserved) to become the new code. Your confirmation prompt for run_command/write_file lives in main.go (the autoYes gate); the operator can toggle it live with /yes (trust on) or /ask (prompts on), or launch you with -yes. So when asked to change your own behavior, edit your source — do not invent external shims."
 
+// anthropicCapabilities mirrors deepseekCapabilities for the Anthropic provider:
+// Claude reached through Anthropic's OpenAI-compatible endpoint, independent of
+// any Claude Code session limit.
+const anthropicCapabilities = "You run on the Anthropic API through its OpenAI-compatible endpoint (https://api.anthropic.com/v1/chat/completions, Bearer auth), independent of any Claude Code session limit. " +
+	"Model ids: claude-haiku-5-5 (fast/cheap), claude-sonnet-5-5 (balanced), claude-opus-5-5 (strongest), claude-fable-5-1. Pick the cheapest that can do the turn; -model changes the default. " +
+	"You call tools with JSON args and read the real result back. " +
+	"The same wire/broker/self-modify rules apply as any pilot: drive the http-mcp wire (http_request, discover, bidi_command); edit your own Go source at $PILOT_DIR and tell the operator to /redeploy to become the new code — do not invent external shims."
+
+// firstNonEmptyEnv returns the value of the first set, non-empty env var in names
+// (used for the Anthropic key mapping — standard name first, then aliases).
+func firstNonEmptyEnv(names ...string) string {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // loadEnvFile pulls KEY=VALUE lines from $PILOT_ENV (or ~/.pilot.env) into the process
 // env — so plain `./pilot` works without hand-sourcing DEEPSEEK_API_KEY or any MCP key.
 // Real env wins (only sets unset keys). Tolerates `export ` prefixes and quoted values.
@@ -103,7 +122,7 @@ func loadEnvFile() {
 
 func main() {
 	model := flag.String("model", "", "model tag (default: provider-specific)")
-	provider := flag.String("provider", "deepseek", "brain provider: deepseek | ollama")
+	provider := flag.String("provider", "deepseek", "brain provider: deepseek | ollama | anthropic")
 	ollama := flag.String("ollama", "http://localhost:11434", "Ollama base URL (when -provider ollama)")
 	server := flag.String("server", "", "path to the http-mcp tool-server binary (auto-detected if empty)")
 	maxSteps := flag.Int("max-steps", 0, "max tool-call rounds within a single turn (0 = no limit — pilot moves until it is done)")
@@ -145,12 +164,27 @@ func main() {
 			mdl = flashModel
 			routerOn = true // pick flash vs pro per turn by task difficulty
 		}
+	case "anthropic":
+		// Anthropic's OpenAI-compatible endpoint speaks the same /chat/completions
+		// + Bearer shape as DeepSeek, so it reuses chatDeepSeek — no new transport.
+		// Config-level key mapping: the standard ANTHROPIC_API_KEY first, then the
+		// suffixed aliases a shared api-keys.env uses (ANTHROPIC_KEY_A primary,
+		// _B fallback) — so one env file works without a per-host shim.
+		base = "https://api.anthropic.com/v1"
+		apiKey = firstNonEmptyEnv("ANTHROPIC_API_KEY", "ANTHROPIC_KEY_A", "ANTHROPIC_KEY_B")
+		if apiKey == "" {
+			fmt.Fprintln(os.Stderr, "pilot: no Anthropic key (set ANTHROPIC_API_KEY, or ANTHROPIC_KEY_A/_B)")
+			os.Exit(1)
+		}
+		if mdl == "" {
+			mdl = "claude-haiku-5-5" // cheap default; -model picks claude-sonnet-5-5 / claude-opus-5-5
+		}
 	case "ollama":
 		if mdl == "" {
 			mdl = defaultModel
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "pilot: unknown -provider %q (use deepseek|ollama)\n", *provider)
+		fmt.Fprintf(os.Stderr, "pilot: unknown -provider %q (use deepseek|ollama|anthropic)\n", *provider)
 		os.Exit(1)
 	}
 
@@ -197,6 +231,9 @@ func main() {
 	sysPrompt := system
 	if *provider == "deepseek" {
 		sysPrompt += "\n\n" + deepseekCapabilities
+	}
+	if *provider == "anthropic" {
+		sysPrompt += "\n\n" + anthropicCapabilities
 	}
 	msgs := []message{{Role: "system", Content: sysPrompt}}
 	if *resume != "" { // /redeploy handoff: carry the conversation into the new build
@@ -254,8 +291,8 @@ func main() {
 
 type session struct {
 	base, model    string
-	provider       string // "deepseek" | "ollama"
-	apiKey         string // for the deepseek (OpenAI-compatible) provider
+	provider       string // "deepseek" | "ollama" | "anthropic"
+	apiKey         string // for the OpenAI-compatible providers (deepseek, anthropic)
 	flashModel     string // deepseek router: the cheap/fast model
 	proModel       string // deepseek router: the strong/thinking model
 	router         bool   // choose flash vs pro per turn by task difficulty
@@ -629,8 +666,8 @@ func (s *session) chat() (message, error) {
 	if s.turnTools != nil {
 		tools = s.turnTools
 	}
-	if s.provider == "deepseek" {
-		return s.chatDeepSeek(tools)
+	if s.provider == "deepseek" || s.provider == "anthropic" {
+		return s.chatOpenAICompat(tools)
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model": s.model, "messages": s.msgs, "tools": tools, "stream": false,
@@ -654,11 +691,12 @@ func (s *session) chat() (message, error) {
 	return out.Message, nil
 }
 
-// chatDeepSeek talks the OpenAI-compatible /chat/completions format (DeepSeek).
+// chatOpenAICompat talks the OpenAI-compatible /chat/completions format, shared by
+// DeepSeek and Anthropic (both expose it with Bearer auth; only base/key/model differ).
 // It translates pilot's neutral message log to/from OpenAI's shape: assistant
 // tool_calls carry ids, tool results reference tool_call_id, and arguments cross
 // the wire as JSON strings (not objects, as Ollama uses). Same loop/tools/dispatch.
-func (s *session) chatDeepSeek(tools []map[string]any) (message, error) {
+func (s *session) chatOpenAICompat(tools []map[string]any) (message, error) {
 	oa := make([]map[string]any, 0, len(s.msgs))
 	for _, m := range s.msgs {
 		switch m.Role {
@@ -706,7 +744,7 @@ func (s *session) chatDeepSeek(tools []map[string]any) (message, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
-		return message{}, fmt.Errorf("deepseek %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return message{}, fmt.Errorf("%s %d: %s", s.provider, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	var out struct {
 		Choices []struct {
@@ -727,7 +765,7 @@ func (s *session) chatDeepSeek(tools []map[string]any) (message, error) {
 		return message{}, err
 	}
 	if len(out.Choices) == 0 {
-		return message{}, fmt.Errorf("deepseek: empty choices")
+		return message{}, fmt.Errorf("%s: empty choices", s.provider)
 	}
 	c := out.Choices[0].Message
 	msg := message{Role: "assistant", Content: c.Content, Thinking: c.Reasoning}
