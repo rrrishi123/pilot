@@ -41,6 +41,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const defaultModel = "hf.co/yuxinlu1/gemma-4-12B-coder-fable5-composer2.5-v1-GGUF:Q4_K_M"
@@ -601,9 +602,13 @@ func (s *session) turn(userLine string) {
 			if s.interactive {
 				fmt.Printf("\033[1;35mpilot ❯\033[0m \033[2m[%s]\033[0m %s\n", dur, answer)
 				fmt.Fprintf(os.Stderr, "\033[2m%s\033[0m\n", strings.Repeat("·", 3)) // separate pilot's answer from your next line
-			} else {
-				// Non-interactive (daemon, pipe): just log to stderr
+			} else if s.daemon {
+				// Daemon: a one-line log entry on stderr
 				fmt.Fprintf(os.Stderr, "\033[2mpilot ❯ [%s] %s\033[0m\n", dur, oneLine(answer))
+			} else {
+				// -p / piped stdin: the full answer on stdout (it used to be cut to 200 chars on stderr)
+				fmt.Fprintln(os.Stderr, "\033[2mpilot ❯ ["+dur+"]\033[0m")
+				fmt.Println(answer)
 			}
 			return
 		}
@@ -611,7 +616,7 @@ func (s *session) turn(userLine string) {
 		for _, tc := range reply.ToolCalls {
 			args, _ := json.Marshal(tc.Function.Arguments)
 			sig := tc.Function.Name + string(args)
-			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLine(string(args)))
+			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLineN(string(args), 600))
 			var out string
 			if seen[sig] { // identical call already made — refuse and push it to answer
 				out = "Duplicate call suppressed — you already have this result above. Stop calling tools and answer the user now."
@@ -620,7 +625,7 @@ func (s *session) turn(userLine string) {
 				out = "tool error: " + err.Error()
 			}
 			seen[sig] = true
-			fmt.Fprintf(os.Stderr, "\033[32m  ← %s\033[0m\n", oneLine(out))
+			fmt.Fprintf(os.Stderr, "\033[32m  ← %s\033[0m\n", oneLineN(out, 1000))
 			s.msgs = append(s.msgs, message{Role: "tool", ToolName: tc.Function.Name, ToolCallID: tc.ID, Content: out})
 		}
 	}
@@ -1581,6 +1586,9 @@ func scopeTools(userLine string, all []map[string]any) []map[string]any {
 func (s *session) dispatch(name string, args map[string]any) (string, error) {
 	switch name {
 	case "run_command", "write_file":
+		if !s.autoYes && s.interactive {
+			fmt.Fprint(os.Stderr, describeAction(name, args))
+		}
 		if !s.confirm(name) {
 			return "User declined to run this " + name + ". Do not retry it; ask the user how to proceed.", nil
 		}
@@ -1822,6 +1830,24 @@ func (s *session) pilotSpawn(args map[string]any) string {
 	return fmt.Sprintf("spawned new pilot with instructions from %s (will read when it starts). output: %s", tmpf.Name(), string(out))
 }
 
+// describeAction prints what an approval is for in full, so the one-line tool echo
+// (which is clipped) is not all the operator has to judge by. write_file shows the
+// path, size and the first 1500 bytes of the content.
+func describeAction(name string, args map[string]any) string {
+	switch name {
+	case "run_command":
+		return "\033[33m  command:\033[0m " + argStr(args, "command") + "\n"
+	case "write_file":
+		c := argStr(args, "content")
+		prev := c
+		if len(prev) > 1500 {
+			prev = prev[:runeCut(prev, 1500)] + fmt.Sprintf("\n…[+%d bytes not shown]", len(c)-1500)
+		}
+		return fmt.Sprintf("\033[33m  path:\033[0m %s  (%d bytes)\n\033[2m%s\033[0m\n", argStr(args, "path"), len(c), prev)
+	}
+	return ""
+}
+
 // confirm asks before a mutating action. Uses readline when available,
 // falls back to raw stdin otherwise.
 func (s *session) confirm(action string) bool {
@@ -1857,9 +1883,20 @@ func argStr(m map[string]any, k string) string {
 
 func clip(s string, n int) string {
 	if len(s) > n {
-		return s[:n] + fmt.Sprintf("\n…[truncated, %d bytes total]", len(s))
+		return s[:runeCut(s, n)] + fmt.Sprintf("\n…[truncated, %d bytes total]", len(s))
 	}
 	return s
+}
+
+// runeCut returns the largest index <= n that does not split a UTF-8 character.
+func runeCut(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return n
 }
 
 // ---- helpers ----
@@ -1901,10 +1938,14 @@ func isTTY(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-func oneLine(s string) string {
+func oneLine(s string) string { return oneLineN(s, 200) }
+
+// oneLineN flattens s to one line of at most n bytes (cut on a character boundary),
+// marking a cut with the full length so a truncated echo is never mistaken for the whole.
+func oneLineN(s string, n int) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	if len(s) > 200 {
-		s = s[:200] + "…"
+	if len(s) > n {
+		s = s[:runeCut(s, n)] + fmt.Sprintf("…[+%d bytes]", len(s)-n)
 	}
 	return s
 }
