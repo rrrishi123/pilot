@@ -103,8 +103,9 @@ func loadEnvFile() {
 
 func main() {
 	model := flag.String("model", "", "model tag (default: provider-specific)")
-	provider := flag.String("provider", "deepseek", "brain provider: deepseek | ollama")
+	provider := flag.String("provider", "deepseek", "brain provider: deepseek | ollama | anthropic")
 	ollama := flag.String("ollama", "http://localhost:11434", "Ollama base URL (when -provider ollama)")
+	keyEnv := flag.String("key-env", "", "anthropic: name of the env var / api-keys.env entry holding the key (e.g. ANTHROPIC_KEY_A)")
 	server := flag.String("server", "", "path to the http-mcp tool-server binary (auto-detected if empty)")
 	maxSteps := flag.Int("max-steps", 0, "max tool-call rounds within a single turn (0 = no limit — pilot moves until it is done)")
 	showThinking := flag.Bool("show-thinking", false, "print the model's hidden reasoning (full — no truncation)")
@@ -149,8 +150,21 @@ func main() {
 		if mdl == "" {
 			mdl = defaultModel
 		}
+	case "anthropic":
+		base = "https://api.anthropic.com/v1"
+		if mdl == "" {
+			fmt.Fprintln(os.Stderr, "pilot: -model is required for -provider anthropic")
+			os.Exit(1)
+		}
+		key, src := resolveAnthropicKey(*keyEnv, keyFiles())
+		if key == "" {
+			fmt.Fprintln(os.Stderr, "pilot: no Anthropic key found (set ANTHROPIC_API_KEY, or -key-env NAME with NAME in env or ~/.8/secrets/api-keys.env)")
+			os.Exit(1)
+		}
+		apiKey = key
+		fmt.Fprintf(os.Stderr, "\033[2manthropic key: %s\033[0m\n", src)
 	default:
-		fmt.Fprintf(os.Stderr, "pilot: unknown -provider %q (use deepseek|ollama)\n", *provider)
+		fmt.Fprintf(os.Stderr, "pilot: unknown -provider %q (use deepseek|ollama|anthropic)\n", *provider)
 		os.Exit(1)
 	}
 
@@ -254,7 +268,7 @@ func main() {
 
 type session struct {
 	base, model    string
-	provider       string // "deepseek" | "ollama"
+	provider       string // "deepseek" | "ollama" | "anthropic"
 	apiKey         string // for the deepseek (OpenAI-compatible) provider
 	flashModel     string // deepseek router: the cheap/fast model
 	proModel       string // deepseek router: the strong/thinking model
@@ -629,7 +643,7 @@ func (s *session) chat() (message, error) {
 	if s.turnTools != nil {
 		tools = s.turnTools
 	}
-	if s.provider == "deepseek" {
+	if s.provider == "deepseek" || s.provider == "anthropic" {
 		return s.chatDeepSeek(tools)
 	}
 	body, _ := json.Marshal(map[string]any{
@@ -706,7 +720,7 @@ func (s *session) chatDeepSeek(tools []map[string]any) (message, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
-		return message{}, fmt.Errorf("deepseek %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return message{}, fmt.Errorf("%s %d: %s", s.provider, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	var out struct {
 		Choices []struct {
@@ -746,6 +760,83 @@ func (s *session) chatDeepSeek(tools []map[string]any) (message, error) {
 		msg.ToolCalls = append(msg.ToolCalls, call)
 	}
 	return msg, nil
+}
+
+// keyFiles lists the env-style files that may hold provider keys.
+func keyFiles() []string {
+	var files []string
+	if p := os.Getenv("PILOT_API_KEYS"); p != "" {
+		files = append(files, p)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		files = append(files, filepath.Join(home, ".8", "secrets", "api-keys.env"))
+	}
+	return files
+}
+
+// readKeyFile parses KEY=VALUE lines into a local map. Nothing is exported to the environment.
+func readKeyFile(path string) map[string]string {
+	m := map[string]string{}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return m
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		ln = strings.TrimSpace(ln)
+		ln = strings.TrimSpace(strings.TrimPrefix(ln, "export "))
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if k != "" {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+// lookupKey finds name in the environment first, then in the files.
+// It returns the value and a source label that holds the name only, never the value.
+func lookupKey(name string, files []string) (string, string) {
+	if v := os.Getenv(name); v != "" {
+		return v, name
+	}
+	for _, f := range files {
+		if v := readKeyFile(f)[name]; v != "" {
+			return v, name + " (" + filepath.Base(f) + ")"
+		}
+	}
+	return "", ""
+}
+
+// resolveAnthropicKey picks the Anthropic key. Order: ANTHROPIC_API_KEY; the -key-env name;
+// the name in PILOT_ANTHROPIC_KEY_ENV; then ANTHROPIC_KEY_A and ANTHROPIC_KEY_B.
+// It returns the key and a source name (never the value).
+func resolveAnthropicKey(keyEnv string, files []string) (key, source string) {
+	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" {
+		return v, "ANTHROPIC_API_KEY"
+	}
+	if keyEnv != "" {
+		if v, src := lookupKey(keyEnv, files); v != "" {
+			return v, src
+		}
+	}
+	if name := os.Getenv("PILOT_ANTHROPIC_KEY_ENV"); name != "" {
+		if v, src := lookupKey(name, files); v != "" {
+			return v, src
+		}
+	}
+	for _, name := range []string{"ANTHROPIC_KEY_A", "ANTHROPIC_KEY_B"} {
+		if v, src := lookupKey(name, files); v != "" {
+			return v, src
+		}
+	}
+	return "", ""
 }
 
 // resolveDeepSeekModel asks the API which models exist now and prefers the cheap
