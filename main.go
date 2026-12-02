@@ -161,8 +161,12 @@ func main() {
 		}
 		apiKey = key
 		fmt.Fprintf(os.Stderr, "\033[2manthropic key: %s\033[0m\n", src)
+		if *keyEnv != "" && !strings.HasPrefix(src, *keyEnv) { // a typo'd -key-env must not pass silently
+			fmt.Fprintf(os.Stderr, "\033[33mpilot: -key-env %s not found in the environment or api-keys.env; using %s instead\033[0m\n", *keyEnv, src)
+		}
 		if mdl == "" { // no -model: discover models from the API and choose per turn by intent
 			anthR = newAnthRouter(apiKey)
+			fmt.Fprintln(os.Stderr, "\033[2manthropic: listing models and timing each line (a few seconds)…\033[0m")
 			if err := anthR.refresh(true); err != nil {
 				fmt.Fprintf(os.Stderr, "pilot: could not list Anthropic models (%v); pass -model to pin one\n", err)
 				os.Exit(1)
@@ -616,7 +620,7 @@ func (s *session) turn(userLine string) {
 		for _, tc := range reply.ToolCalls {
 			args, _ := json.Marshal(tc.Function.Arguments)
 			sig := tc.Function.Name + string(args)
-			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLineN(string(args), 600))
+			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLineN(jsonPlain(tc.Function.Arguments), 600))
 			var out string
 			if seen[sig] { // identical call already made — refuse and push it to answer
 				out = "Duplicate call suppressed — you already have this result above. Stop calling tools and answer the user now."
@@ -630,7 +634,7 @@ func (s *session) turn(userLine string) {
 		}
 	}
 	if s.maxSteps > 0 {
-		fmt.Fprintf(os.Stderr, "\033[33mpilot: gave up after %d tool rounds this turn\033[0m\n", s.maxSteps)
+		fmt.Fprintf(os.Stderr, "\033[33mpilot: stopped after %d tool rounds this turn (-max-steps); say \"continue\" to carry on\033[0m\n", s.maxSteps)
 	}
 	s.lastTurnDur = time.Since(t0)
 }
@@ -1872,6 +1876,18 @@ func (s *session) confirm(action string) bool {
 		a = strings.ToLower(strings.TrimSpace(line))
 	}
 	return a == "y" || a == "yes"
+}
+
+// jsonPlain renders v as JSON for display without Go's HTML escaping (so && and >
+// are not shown as \u0026 and \u003e in the tool echo).
+func jsonPlain(v any) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return ""
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func argStr(m map[string]any, k string) string {

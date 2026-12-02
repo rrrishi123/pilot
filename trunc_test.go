@@ -34,3 +34,9 @@ func TestDescribeActionShowsFullCommand(t *testing.T) {
 		t.Fatalf("write_file detail: %q", d[:80])
 	}
 }
+
+func TestJSONPlainKeepsShellChars(t *testing.T) {
+	if got := jsonPlain(map[string]any{"command": "a && b > c"}); got != `{"command":"a && b > c"}` {
+		t.Fatal(got)
+	}
+}
