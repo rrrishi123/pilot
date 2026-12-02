@@ -90,6 +90,12 @@ func (lr *lineReader) renderRows(promptLen int, buf []rune) int {
 // render draws prompt + buffer and positions the cursor. Cursor is hidden during
 // the redraw so there is no perceived flicker.
 func (lr *lineReader) render(prompt string, buf []rune, cursor int) {
+	// The pane can be resized while the prompt is open (tmux split, window drag). A
+	// width read only at readLine start made a long wrapped line re-print a copy of
+	// itself on every keystroke, because the row count to move back up was wrong.
+	if w, _, e := term.GetSize(lr.fd); e == nil && w > 0 {
+		lr.termW = w
+	}
 	fmt.Fprint(os.Stdout, "\033[?25l") // hide cursor
 
 	// Move back to the start of the previous render
