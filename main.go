@@ -132,6 +132,7 @@ func main() {
 	mdl := *model
 	flashModel, proModel := "", ""
 	routerOn := false
+	var anthR *anthRouter
 	switch *provider {
 	case "deepseek":
 		base = "https://api.deepseek.com"
@@ -151,11 +152,7 @@ func main() {
 			mdl = defaultModel
 		}
 	case "anthropic":
-		base = "https://api.anthropic.com/v1"
-		if mdl == "" {
-			fmt.Fprintln(os.Stderr, "pilot: -model is required for -provider anthropic")
-			os.Exit(1)
-		}
+		base = anthropicBase()
 		key, src := resolveAnthropicKey(*keyEnv, keyFiles())
 		if key == "" {
 			fmt.Fprintln(os.Stderr, "pilot: no Anthropic key found (set ANTHROPIC_API_KEY, or -key-env NAME with NAME in env or ~/.8/secrets/api-keys.env)")
@@ -163,6 +160,15 @@ func main() {
 		}
 		apiKey = key
 		fmt.Fprintf(os.Stderr, "\033[2manthropic key: %s\033[0m\n", src)
+		if mdl == "" { // no -model: discover models from the API and choose per turn by intent
+			anthR = newAnthRouter(apiKey)
+			if err := anthR.refresh(true); err != nil {
+				fmt.Fprintf(os.Stderr, "pilot: could not list Anthropic models (%v); pass -model to pin one\n", err)
+				os.Exit(1)
+			}
+			mdl = anthR.fast.ID
+			fmt.Fprintf(os.Stderr, "\033[2manthropic models (from the API): fast=%s strong=%s\033[0m\n", anthR.fast.ID, anthR.strong.ID)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "pilot: unknown -provider %q (use deepseek|ollama|anthropic)\n", *provider)
 		os.Exit(1)
@@ -239,7 +245,7 @@ func main() {
 
 	sess := &session{
 		base: base, model: mdl, provider: *provider, apiKey: apiKey,
-		flashModel: flashModel, proModel: proModel, router: routerOn,
+		flashModel: flashModel, proModel: proModel, router: routerOn, anthR: anthR,
 		mcp: mcp, bridges: bridges, castleFile: *castle, tools: tools, maxSteps: *maxSteps,
 		showThinking: *showThinking, autoYes: *autoYes, lean: *lean, logPath: *logPath,
 		noReadline: *noReadline, daemon: *daemon, oneShot: *oneShot,
@@ -268,14 +274,16 @@ func main() {
 
 type session struct {
 	base, model    string
-	provider       string // "deepseek" | "ollama" | "anthropic"
-	apiKey         string // for the deepseek (OpenAI-compatible) provider
-	flashModel     string // deepseek router: the cheap/fast model
-	proModel       string // deepseek router: the strong/thinking model
-	router         bool   // choose flash vs pro per turn by task difficulty
-	turnModel      string // model chosen for the current turn
-	turnThinking   bool   // whether to enable reasoning this turn
-	turnEffort     string // reasoning_effort when thinking
+	provider       string      // "deepseek" | "ollama" | "anthropic"
+	apiKey         string      // for the deepseek (OpenAI-compatible) provider
+	flashModel     string      // deepseek router: the cheap/fast model
+	proModel       string      // deepseek router: the strong/thinking model
+	anthR          *anthRouter // anthropic: runtime model discovery + per-turn choice (nil when -model pins one)
+	ctxChars       int         // per-model context budget in chars (0 = default)
+	router         bool        // choose flash vs pro per turn by task difficulty
+	turnModel      string      // model chosen for the current turn
+	turnThinking   bool        // whether to enable reasoning this turn
+	turnEffort     string      // reasoning_effort when thinking
 	mcp            *mcpServer
 	bridges        map[string]bridge // "<name>_" prefix -> bridged MCP (HTTP or stdio), config-driven
 	castleFile     string            // if set, dump the session here each turn for the block-world UI
@@ -546,6 +554,8 @@ func (s *session) turn(userLine string) {
 			tag = "pro · thinking"
 		}
 		fmt.Fprintf(os.Stderr, "\033[2m· %s\033[0m\n", tag)
+	} else if s.anthR != nil {
+		fmt.Fprintf(os.Stderr, "\033[2m· %s\033[0m\n", s.turnModel)
 	}
 
 	// Host-side curation: a weak model handed the whole surface freelances (it
@@ -877,22 +887,24 @@ func resolveDeepSeekModel(apiKey, role string) string {
 // actions. This is how pilot spends thought only when the task earns it — the same
 // discipline I use. Escalation is possible later (retry pro if flash stalls).
 func (s *session) route(userLine string) {
+	if s.anthR != nil {
+		if err := s.anthR.refresh(false); err != nil {
+			fmt.Fprintf(os.Stderr, "\033[2mpilot: model list refresh failed (%v); keeping the last choice\033[0m\n", err)
+		}
+		m := s.anthR.choose(isHardIntent(userLine))
+		s.turnModel, s.turnThinking, s.turnEffort = m.ID, false, ""
+		s.model = m.ID
+		if m.MaxInput > 0 {
+			s.ctxChars = int(float64(m.MaxInput) * 1.8 * 0.8)
+		}
+		return
+	}
 	s.turnModel, s.turnThinking, s.turnEffort = s.flashModel, false, ""
 	if !s.router {
 		s.turnModel = s.model
 		return
 	}
-	l := strings.ToLower(userLine)
-	hard := len(userLine) > 240
-	for _, kw := range []string{"why", "design", "architect", "debate", "analyz", "compare",
-		"plan", "refactor", "strateg", "trade-off", "tradeoff", "decide", "evaluate", "reason",
-		"prove", "root cause", "orchestrat", "redesign", "critique", "explain how", "step by step",
-		"figure out", "think through", "weigh", "implications", "consequence"} {
-		if strings.Contains(l, kw) {
-			hard = true
-			break
-		}
-	}
+	hard := isHardIntent(userLine)
 	if hard {
 		s.turnModel, s.turnThinking, s.turnEffort = s.proModel, true, "high"
 	}
@@ -904,9 +916,12 @@ func (s *session) route(userLine string) {
 // plus its assistant/tool exchange), never the current one — so tool_call/result
 // pairs stay intact for the OpenAI/DeepSeek message format.
 func (s *session) compact() {
-	const budget = 1_500_000 // chars — dense JSON tokenizes at ~1.8 chars/token (observed: 2M chars
+	budget := 1_500_000 // chars — dense JSON tokenizes at ~1.8 chars/token (observed: 2M chars
 	// hit 1,091,115 tokens, over DeepSeek's 1,048,565 cap and unrecoverable), so
 	// 1.5M chars ≈ 830k tokens worst case: real headroom under the 1M-token window.
+	if s.ctxChars > 0 && s.ctxChars < budget {
+		budget = s.ctxChars // a smaller-context model (from the API's max_input_tokens)
+	}
 	size := func() int {
 		n := 0
 		for _, m := range s.msgs {
