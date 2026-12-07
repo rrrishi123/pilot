@@ -128,7 +128,7 @@ func main() {
 	server := flag.String("server", "", "path to the http-mcp tool-server binary (auto-detected if empty)")
 	maxSteps := flag.Int("max-steps", 0, "max tool-call rounds within a single turn (0 = no limit — pilot moves until it is done)")
 	showThinking := flag.Bool("show-thinking", false, "print the model's hidden reasoning (full — no truncation)")
-	autoYes := flag.Bool("yes", true, "auto-approve mutating tools (run_command, write_file) without asking")
+	autoYes := flag.Bool("yes", false, "auto-approve mutating tools (run_command, write_file) without asking")
 	lean := flag.Bool("lean", false, "host-side curation: offer only the core tools each turn, unlocking probe/channel tools (discover, bidi_command) when the turn's intent asks for them — raises the floor for a weak model")
 	logPath := flag.String("log", filepath.Join(os.TempDir(), "pilot-toolserver.log"),
 		"file for the tool-server's logs, so they stay out of the chat")
