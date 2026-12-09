@@ -41,6 +41,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const defaultModel = "hf.co/yuxinlu1/gemma-4-12B-coder-fable5-composer2.5-v1-GGUF:Q4_K_M"
@@ -290,6 +291,8 @@ func main() {
 // ---- conversation ----
 
 type session struct {
+	lastCall       string // /more: name + args of the most recent tool call (full)
+	lastResult     string // /more: the most recent tool result (full, untruncated)
 	base, model    string
 	provider       string // "deepseek" | "ollama" | "anthropic"
 	apiKey         string // for the OpenAI-compatible providers (deepseek, anthropic)
@@ -516,6 +519,18 @@ func repl(s *session, names []string, bin string) {
 				s.autoYes = false
 				fmt.Fprintln(os.Stderr, "\033[2mtrust OFF — mutating tools will ask again\033[0m")
 				continue
+			case "/more": // print the last tool call + result in full (the echo above is clipped)
+				if s.lastResult == "" {
+					fmt.Fprintln(os.Stderr, "\033[2mnothing to show yet — no tool has run this session\033[0m")
+				} else {
+					fmt.Fprintf(os.Stderr, "\033[36m  → %s\033[0m\n", s.lastCall)
+					fmt.Fprintf(os.Stderr, "\033[32m  ← (%d bytes)\033[0m\n", len(s.lastResult))
+					fmt.Println(s.lastResult)
+				}
+				continue
+			case "/help", "/?":
+				fmt.Fprint(os.Stderr, slashHelp)
+				continue
 			case "/exit", "/quit", "/bye":
 				if s.lr != nil {
 					s.lr.saveHistory()
@@ -624,7 +639,7 @@ func (s *session) turn(userLine string) {
 		for _, tc := range reply.ToolCalls {
 			args, _ := json.Marshal(tc.Function.Arguments)
 			sig := tc.Function.Name + string(args)
-			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLine(string(args)))
+			fmt.Fprintf(os.Stderr, "\033[36m  → %s %s\033[0m\n", tc.Function.Name, oneLineN(jsonPlain(tc.Function.Arguments), echoCallBytes))
 			var out string
 			if seen[sig] { // identical call already made — refuse and push it to answer
 				out = "Duplicate call suppressed — you already have this result above. Stop calling tools and answer the user now."
@@ -633,7 +648,9 @@ func (s *session) turn(userLine string) {
 				out = "tool error: " + err.Error()
 			}
 			seen[sig] = true
-			fmt.Fprintf(os.Stderr, "\033[32m  ← %s\033[0m\n", oneLine(out))
+			s.lastCall = tc.Function.Name + " " + jsonPlain(tc.Function.Arguments)
+			s.lastResult = out
+			fmt.Fprintf(os.Stderr, "\033[32m  ← %s\033[0m\n", oneLineN(out, echoResultBytes))
 			s.msgs = append(s.msgs, message{Role: "tool", ToolName: tc.Function.Name, ToolCallID: tc.ID, Content: out})
 		}
 	}
@@ -1056,7 +1073,7 @@ func (s *session) redeploy() {
 		_ = os.WriteFile(sessFile, b, 0o600)
 	}
 	bin := filepath.Join(dir, "pilot")
-	argv := append([]string{bin}, execArgsWithResume(sessFile)...)
+	argv := append([]string{bin}, execArgsWithResume(sessFile, s.autoYes)...)
 	// Carry pilot name through redeploy
 	argv = append(argv, "-name", s.name)
 	// hand off the terminal cleanly, then replace this process image in place.
@@ -1139,7 +1156,7 @@ func pilotDir() string {
 
 // execArgsWithResume preserves the current launch flags across the re-exec and
 // swaps in a fresh -resume file (dropping any stale one).
-func execArgsWithResume(sessFile string) []string {
+func execArgsWithResume(sessFile string, autoYes bool) []string {
 	var out []string
 	skip := false
 	for _, a := range os.Args[1:] {
@@ -1154,9 +1171,13 @@ func execArgsWithResume(sessFile string) []string {
 		if strings.HasPrefix(a, "-resume=") || strings.HasPrefix(a, "--resume=") {
 			continue
 		}
+		// drop any launch-time -yes: the CURRENT trust state (/yes, /ask) wins across a redeploy
+		if a == "-yes" || a == "--yes" || strings.HasPrefix(a, "-yes=") || strings.HasPrefix(a, "--yes=") {
+			continue
+		}
 		out = append(out, a)
 	}
-	return append(out, "-resume", sessFile)
+	return append(out, fmt.Sprintf("-yes=%t", autoYes), "-resume", sessFile)
 }
 
 // ---- native MCP client over HTTP (JSON-RPC 2.0, streamable-HTTP) ----
@@ -1794,6 +1815,29 @@ func clip(s string, n int) string {
 	return s
 }
 
+// jsonPlain renders v as JSON for display without Go's HTML escaping (so && and >
+// are not shown as \u0026 and \u003e in the tool echo).
+func jsonPlain(v any) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return ""
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// runeCut returns the largest index <= n that lies on a UTF-8 character boundary.
+func runeCut(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return n
+}
+
 // ---- helpers ----
 
 // resolveServer finds the http-mcp binary: explicit flag, then $HTTP_MCP_BIN,
@@ -1833,10 +1877,20 @@ func isTTY(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-func oneLine(s string) string {
+// Tool-echo budgets (bytes). The echo is a preview; /more prints the full last result.
+const (
+	echoCallBytes   = 1200
+	echoResultBytes = 3000
+)
+
+func oneLine(s string) string { return oneLineN(s, 200) }
+
+// oneLineN flattens s to one line of at most n bytes (cut on a character boundary),
+// marking a cut with the full length so a truncated echo is never mistaken for the whole.
+func oneLineN(s string, n int) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	if len(s) > 200 {
-		s = s[:200] + "…"
+	if len(s) > n {
+		s = s[:runeCut(s, n)] + fmt.Sprintf("…[+%d bytes]", len(s)-n)
 	}
 	return s
 }
@@ -1862,3 +1916,15 @@ func selfVersion() string {
 	}
 	return fallbackVersion
 }
+
+// slashHelp is what /help prints. Slash commands are handled by the host and never
+// sent to the model.
+const slashHelp = "\033[2m" + `slash commands (handled locally, not sent to the model):
+  /help, /?          this list
+  /more              print the last tool call and its full result (the echo is clipped)
+  /yes, /trust       stop asking before run_command / write_file this session
+  /ask               ask again before run_command / write_file
+  /redeploy          rebuild from the source dir ($PILOT_DIR) and re-exec in place, keeping the session
+  /exit, /quit, /bye leave the REPL
+note: http_request, bidi_command and MCP tools are NOT gated by /ask or -yes=false.
+` + "\033[0m"

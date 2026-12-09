@@ -23,7 +23,9 @@ type lineReader struct {
 	histFile string
 	hist     []string
 	termW    int    // terminal width (cols); 0 if unknown
-	oldRows  int    // how many terminal rows the PREVIOUS render used
+	curRow   int    // screen row (0 = top of the editor block) the cursor was left on after the last render
+	drawn    int    // how many screen rows the last render drew (incl. any scroll indicator)
+	winStart int    // first buffer row shown when the input is taller than the screen
 	preload  string // set by interrupt recovery
 }
 
@@ -56,93 +58,206 @@ func (lr *lineReader) saveHistory() {
 	}
 }
 
-// displayCols returns how many visual columns s occupies (adding promptLen if on
-// the first buffer row). Wrapping is counted via lr.termW (0 = no wrapping).
-func (lr *lineReader) displayCols(s string, promptLen int) int {
-	cols := promptLen
-	for _, ch := range s {
-		if ch == '\n' {
-			cols = 0
-		} else {
-			cols++
-		}
-		if lr.termW > 0 && cols >= lr.termW {
-			cols = 0
-		}
-	}
-	return cols
-}
-
-// renderRows counts how many terminal rows the current prompt+buf would use.
-func (lr *lineReader) renderRows(promptLen int, buf []rune) int {
-	rows := 0
-	col := promptLen
-	for _, ch := range buf {
-		col++
-		if ch == '\n' || (lr.termW > 0 && col >= lr.termW) {
-			rows++
-			col = 0
-		}
-	}
-	return rows
-}
-
-// render draws prompt + buffer and positions the cursor. Cursor is hidden during
-// the redraw so there is no perceived flicker.
-func (lr *lineReader) render(prompt string, buf []rune, cursor int) {
-	fmt.Fprint(os.Stdout, "\033[?25l") // hide cursor
-
-	// Move back to the start of the previous render
-	if lr.oldRows > 0 {
-		fmt.Fprintf(os.Stdout, "\033[%dA", lr.oldRows)
-	}
-	fmt.Fprint(os.Stdout, "\r")
-
-	// Draw the new content
-	promptLen := len([]rune(prompt))
-	fmt.Fprint(os.Stdout, prompt)
-	var lastCh rune
-	for _, ch := range buf {
-		if ch == '\n' {
-			fmt.Fprint(os.Stdout, "\r\n")
-		} else {
-			fmt.Fprint(os.Stdout, string(ch))
-		}
-		lastCh = ch
-	}
-
-	// Count new render height and clear any leftover from the old render
-	newRows := lr.renderRows(promptLen, buf)
-	if lastCh == '\n' {
-		newRows++ // trailing newline adds a blank row
-	}
-	fmt.Fprint(os.Stdout, "\033[J") // clear to end of screen (only visible if old > new)
-
-	// Navigate cursor to the correct position
-	row, col := 0, promptLen
-	for i := 0; i < cursor && i < len(buf); i++ {
-		if buf[i] == '\n' {
-			row++
-			col = 0
-		} else {
-			col++
-			if lr.termW > 0 && col >= lr.termW {
-				row++
-				col = 0
+// visLen is the number of terminal cells a prompt occupies: runes outside ANSI
+// CSI escapes (the confirm prompt carries colour codes that take no space).
+func visLen(s string) int {
+	n := 0
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == 27 && i+1 < len(rs) && rs[i+1] == '[' {
+			i += 2
+			for i < len(rs) && !(rs[i] >= 0x40 && rs[i] <= 0x7e) {
+				i++
 			}
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// layout splits prompt+buf into visual rows. A row that fills the terminal width
+// wraps eagerly (the next char starts a new row), matching how render positions
+// the cursor. Tabs/control chars occupy one cell (render shows them as a space).
+// Returns the rows (content only; row 0 is offset by promptW) and the cursor's
+// row/col (col includes promptW on row 0).
+func (lr *lineReader) layout(promptW int, buf []rune, cursor int) (rows [][]rune, curRow, curCol int) {
+	rows = [][]rune{nil}
+	col := promptW
+	wrappedEmpty := false // current row was just opened by an eager wrap and is still empty
+	for i := 0; i <= len(buf); i++ {
+		if i == cursor {
+			curRow, curCol = len(rows)-1, col
+		}
+		if i == len(buf) {
+			break
+		}
+		ch := buf[i]
+		if ch == '\n' {
+			if wrappedEmpty { // the full row already moved us down; don't add a blank row
+				wrappedEmpty = false
+				continue
+			}
+			rows = append(rows, nil)
+			col = 0
+			continue
+		}
+		if ch < 32 {
+			ch = ' '
+		}
+		rows[len(rows)-1] = append(rows[len(rows)-1], ch)
+		col++
+		wrappedEmpty = false
+		if lr.termW > 0 && col >= lr.termW {
+			rows = append(rows, nil)
+			col = 0
+			wrappedEmpty = true
 		}
 	}
-	up := newRows - row
-	if up > 0 {
-		fmt.Fprintf(os.Stdout, "\033[%dA", up)
+	return
+}
+
+// render draws prompt + buffer and positions the cursor.
+func (lr *lineReader) render(prompt string, buf []rune, cursor int) {
+	lr.draw(prompt, buf, cursor, false)
+}
+
+// draw repaints the editor block. It never moves the cursor above the block it
+// owns and never clears above it: the block is capped at (screen height - 1)
+// rows, so cursor-up can't be clamped by the top of the screen (that clamp used
+// to make the trailing ESC[J erase everything above the prompt on a tall paste).
+// When the input is taller than the cap, a window around the cursor is shown with
+// a one-line "more rows" indicator. final=true draws EVERY row (used on Enter, so
+// the scrollback keeps the whole message and the screen scrolls naturally).
+func (lr *lineReader) draw(prompt string, buf []rune, cursor int, final bool) {
+	// The pane can be resized while the prompt is open (tmux split, window drag).
+	w, h, e := term.GetSize(lr.fd)
+	if e == nil && w > 0 {
+		lr.termW = w
 	}
-	fmt.Fprint(os.Stdout, "\r")
-	if col > 0 {
-		fmt.Fprintf(os.Stdout, "\033[%dC", col)
+	if e != nil || h <= 0 {
+		h = 24
+	}
+	rows, curRow, curCol := lr.layout(visLen(prompt), buf, cursor)
+	total := len(rows)
+
+	maxRows := h - 1
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	indicator := false
+	content := total
+	if !final && total > maxRows {
+		content = maxRows
+		if maxRows >= 2 {
+			indicator = true
+			content = maxRows - 1
+		}
+	}
+	if final || total <= content {
+		lr.winStart = 0
+	} else {
+		if curRow < lr.winStart {
+			lr.winStart = curRow
+		}
+		if curRow >= lr.winStart+content {
+			lr.winStart = curRow - content + 1
+		}
+		if lr.winStart > total-content {
+			lr.winStart = total - content
+		}
+		if lr.winStart < 0 {
+			lr.winStart = 0
+		}
 	}
 
-	lr.oldRows = newRows               // total height of what we just drew — next render moves back this many
-	fmt.Fprint(os.Stdout, "\033[?25h") // show cursor
+	var sb strings.Builder
+	sb.WriteString("\033[?25l") // hide cursor during the redraw
+	up := lr.curRow
+	if up > h-1 {
+		up = h - 1
+	}
+	if up > 0 {
+		fmt.Fprintf(&sb, "\033[%dA", up)
+	}
+	sb.WriteString("\r")
+
+	// Build the screen lines: optional indicator, then the visible buffer rows.
+	type line struct {
+		text  string
+		width int
+	}
+	var lines []line
+	if indicator {
+		ind := fmt.Sprintf("↑%d more rows above · ↓%d below", lr.winStart, total-lr.winStart-content)
+		ir := []rune(ind)
+		if lr.termW > 1 && len(ir) > lr.termW-1 {
+			ir = ir[:lr.termW-1]
+		}
+		lines = append(lines, line{"\033[2m" + string(ir) + "\033[0m", len(ir)})
+	}
+	for r := lr.winStart; r < lr.winStart+content && r < total; r++ {
+		txt := string(rows[r])
+		wd := len(rows[r])
+		if r == 0 {
+			txt = prompt + txt
+			wd += visLen(prompt)
+		}
+		lines = append(lines, line{txt, wd})
+	}
+	for i, ln := range lines {
+		sb.WriteString(ln.text)
+		// ESC[K in the deferred-wrap state (row exactly full) would erase the last
+		// cell, so only clear-to-EOL on rows that don't fill the width.
+		if lr.termW == 0 || ln.width < lr.termW {
+			sb.WriteString("\033[K")
+		}
+		if i < len(lines)-1 {
+			sb.WriteString("\r\n")
+		}
+	}
+	// Erase leftover rows from a taller previous render — strictly BELOW the block.
+	if left := lr.drawn - len(lines); left > 0 {
+		for j := 0; j < left; j++ {
+			sb.WriteString("\r\n\033[2K")
+		}
+		fmt.Fprintf(&sb, "\033[%dA", left)
+	}
+
+	last := len(lines) - 1
+	curScreen := last
+	if !final {
+		curScreen = curRow - lr.winStart
+		if indicator {
+			curScreen++
+		}
+		if curScreen < 0 {
+			curScreen = 0
+		}
+		if curScreen > last {
+			curScreen = last
+		}
+		if d := last - curScreen; d > 0 {
+			fmt.Fprintf(&sb, "\033[%dA", d)
+		}
+		sb.WriteString("\r")
+		if curCol > 0 {
+			fmt.Fprintf(&sb, "\033[%dC", curCol)
+		}
+	}
+	lr.curRow = curScreen
+	lr.drawn = len(lines)
+	sb.WriteString("\033[?25h") // show cursor
+	fmt.Fprint(os.Stdout, sb.String())
+}
+
+// toBottom parks the cursor on a fresh line below the editor block.
+func (lr *lineReader) toBottom() {
+	if d := lr.drawn - 1 - lr.curRow; d > 0 {
+		fmt.Fprintf(os.Stdout, "\033[%dB", d)
+	}
+	fmt.Fprint(os.Stdout, "\r\n")
+	lr.curRow, lr.drawn = 0, 0
 }
 
 // readEscSeq reads bytes after ESC. Returns the full sequence string.
@@ -154,7 +269,7 @@ func (lr *lineReader) readEscSeq() string {
 			break
 		}
 		sb.WriteByte(b)
-		if b >= 0x40 && b <= 0x7e && b != '[' && b != 'O' {
+		if b == 0x7f || (b >= 0x40 && b <= 0x7e && b != '[' && b != 'O') {
 			break
 		}
 		if b < 0x20 {
@@ -183,7 +298,19 @@ func (lr *lineReader) readPaste() []rune {
 			}
 			continue
 		}
-		out = append(out, r)
+		switch {
+		case r == '\r': // CRLF / lone CR from the pasted source -> one newline
+			if next, err := lr.in.Peek(1); err == nil && len(next) == 1 && next[0] == '\n' {
+				lr.in.ReadByte()
+			}
+			out = append(out, '\n')
+		case r == '\t':
+			out = append(out, '\t')
+		case r < 32 && r != '\n':
+			// drop other control chars; they would corrupt the redraw
+		default:
+			out = append(out, r)
+		}
 	}
 }
 
@@ -270,7 +397,7 @@ func (lr *lineReader) readLine(prompt string, record bool) (string, error) {
 	buf := []rune(lr.preload)
 	lr.preload = ""
 	cursor := len(buf)
-	lr.oldRows = 0
+	lr.curRow, lr.drawn, lr.winStart = 0, 0, 0
 	histIdx := len(lr.hist)
 	var saved []rune
 
@@ -294,14 +421,10 @@ func (lr *lineReader) readLine(prompt string, record bool) (string, error) {
 				lr.render(prompt, buf, cursor)
 				continue
 			}
-			// Move cursor below the rendered block (to a clean new line)
-			promptLen := len([]rune(prompt))
-			bot := lr.renderRows(promptLen, buf)
-			if bot-lr.oldRows > 0 {
-				fmt.Fprintf(os.Stdout, "\033[%dB", bot-lr.oldRows)
-			}
-			fmt.Fprint(os.Stdout, "\r\n")
-			lr.oldRows = 0
+			// Redraw ALL rows once (the live view may be a window of a tall paste) so the
+			// scrollback keeps the whole message, then drop to a fresh line below it.
+			lr.draw(prompt, buf, cursor, true)
+			lr.toBottom()
 			line := string(buf)
 			if record && strings.TrimSpace(line) != "" {
 				lr.hist = append(lr.hist, line)
@@ -309,12 +432,12 @@ func (lr *lineReader) readLine(prompt string, record bool) (string, error) {
 			return line, nil
 
 		case 3: // Ctrl+C
-			fmt.Fprint(os.Stdout, "\r\n")
+			lr.toBottom()
 			return "", errAborted
 
 		case 4: // Ctrl+D
 			if len(buf) == 0 {
-				fmt.Fprint(os.Stdout, "\r\n")
+				lr.toBottom()
 				return "", io.EOF
 			}
 
@@ -376,9 +499,9 @@ func (lr *lineReader) readLine(prompt string, record bool) (string, error) {
 				if cursor > 0 {
 					cursor--
 				}
-			case "[H", "[1~", "OH":
+			case "[H", "[1~", "[7~", "OH", "[1;5H":
 				cursor = 0
-			case "[F", "[4~", "OF":
+			case "[F", "[4~", "[8~", "OF", "[1;5F":
 				cursor = len(buf)
 			case "[3~":
 				if cursor < len(buf) {
