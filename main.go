@@ -71,7 +71,7 @@ const deepseekCapabilities = "You run on the DeepSeek API (OpenAI-compatible). K
 // Claude reached through Anthropic's OpenAI-compatible endpoint, independent of
 // any Claude Code session limit.
 const anthropicCapabilities = "You run on the Anthropic API through its OpenAI-compatible endpoint (https://api.anthropic.com/v1/chat/completions, Bearer auth), independent of any Claude Code session limit. " +
-	"Model ids: claude-haiku-5-5 (fast/cheap), claude-sonnet-5-5 (balanced), claude-opus-5-5 (strongest), claude-fable-5-1. Pick the cheapest that can do the turn; -model changes the default. " +
+	"Models resolve live from the API's /v1/models at start (no model name is hardcoded); the ones this key can use are listed below. Pick the cheapest that can do the turn; -model changes the default. " +
 	"You call tools with JSON args and read the real result back. " +
 	"The same wire/broker/self-modify rules apply as any pilot: drive the http-mcp wire (http_request, discover, bidi_command); edit your own Go source at $PILOT_DIR and tell the operator to /redeploy to become the new code — do not invent external shims."
 
@@ -177,8 +177,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "pilot: no Anthropic key (set ANTHROPIC_API_KEY, or ANTHROPIC_KEY_A/_B)")
 			os.Exit(1)
 		}
+		anthropicModels = listAnthropicModels(apiKey) // dynamic: ask the API what exists now
 		if mdl == "" {
-			mdl = "claude-haiku-5-5" // cheap default; -model picks claude-sonnet-5-5 / claude-opus-5-5
+			mdl = pickModel(anthropicModels, []string{"haiku"}) // cheapest tier; -model overrides
+		}
+		if mdl == "" {
+			fmt.Fprintln(os.Stderr, "pilot: could not list Anthropic models (/v1/models); pass -model")
+			os.Exit(1)
 		}
 	case "ollama":
 		if mdl == "" {
@@ -234,7 +239,7 @@ func main() {
 		sysPrompt += "\n\n" + deepseekCapabilities
 	}
 	if *provider == "anthropic" {
-		sysPrompt += "\n\n" + anthropicCapabilities
+		sysPrompt += "\n\n" + anthropicCapabilities + "\nAvailable models (live): " + strings.Join(anthropicModels, ", ") + "."
 	}
 	msgs := []message{{Role: "system", Content: sysPrompt}}
 	if *resume != "" { // /redeploy handoff: carry the conversation into the new build
@@ -801,6 +806,51 @@ func (s *session) chatOpenAICompat(tools []map[string]any) (message, error) {
 		msg.ToolCalls = append(msg.ToolCalls, call)
 	}
 	return msg, nil
+}
+
+// anthropicModels is the live model list for -provider anthropic, filled at start.
+var anthropicModels []string
+
+// listAnthropicModels asks Anthropic's /v1/models which models this key can use,
+// newest first (the API's order) — so, like resolveDeepSeekModel, no model name is
+// hardcoded. Empty on any error; the caller then needs -model.
+func listAnthropicModels(apiKey string) []string {
+	req, _ := http.NewRequest("GET", "https://api.anthropic.com/v1/models?limit=100", nil)
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(out.Data))
+	for _, m := range out.Data {
+		ids = append(ids, m.ID)
+	}
+	return ids
+}
+
+// pickModel returns the first id containing a preferred keyword, else the first id.
+func pickModel(ids, prefer []string) string {
+	for _, kw := range prefer {
+		for _, id := range ids {
+			if strings.Contains(id, kw) {
+				return id
+			}
+		}
+	}
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
 }
 
 // resolveDeepSeekModel asks the API which models exist now and prefers the cheap
